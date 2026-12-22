@@ -212,4 +212,36 @@ describe('failed setupPlcConnection cleanup', () => {
 
     await client.disconnect(true);
   });
+
+  //The first reconnect is still setting up when the connection is lost again and a second reconnect succeeds
+  test.each(['fails', 'succeeds'])('a stale attempt that %s leaves the newer connection alone', async (outcome) => {
+    const client = newClient({ reconnectInterval: 20 });
+    let setups = 0;
+    let finishStaleSetup;
+
+    client.setupPlcConnection = () => ++setups !== 2 ? Promise.resolve() : new Promise((resolve, reject) => {
+      finishStaleSetup = outcome === 'fails' ? () => reject(new Error('Timeout')) : resolve;
+    });
+    let reconnects = 0;
+    client.on('reconnect', () => reconnects++);
+
+    try {
+      await client.connect();
+      client.onConnectionLost(true);
+      await waitFor(() => setups === 2);
+      client.onConnectionLost(true);
+      await waitFor(() => reconnects === 1);
+
+      const socket = client.socket;
+      finishStaleSetup();
+      await new Promise(resolve => setTimeout(resolve, 100));
+
+      expect(client.connection.connected).toBe(true);
+      expect(client.socket).toBe(socket);
+      expect(socket.destroyed).toBe(false);
+      expect(reconnects).toBe(1);
+    } finally {
+      await client.disconnectFromTarget(true);
+    }
+  });
 });
