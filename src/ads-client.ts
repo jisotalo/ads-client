@@ -568,6 +568,13 @@ export class Client extends EventEmitter<AdsClientEvents> {
             await this.setupPlcConnection();
           } catch (err) {
             if (!this.settings.allowHalfOpen) {
+              // Tear down the router socket and connection state left open by registerAdsPort()/setupPlcConnection().
+              // Passing isReconnecting=true suppresses a spurious 'disconnect' event (since 'connect' was never
+              // emitted) and preserves any active auto-reconnect timer when called from reconnectToTarget().
+              // If a newer attempt has already replaced our socket, the connection is no longer ours to tear down.
+              if (this.socket === socket) {
+                await this.disconnectFromTarget(true, true).catch(() => { });
+              }
               return reject(new ClientError(`connectToTarget(): Connection failed - failed to set PLC connection. If target is not PLC runtime, use setting "rawClient". If system is in config mode or there is no PLC software yet, you might want to use setting "allowHalfOpen". Error: ${(err as ClientError).message}`, err));
             }
 
@@ -582,6 +589,11 @@ export class Client extends EventEmitter<AdsClientEvents> {
               this.warn(`"allowHalfOpen" setting is active. No connection to PLC runtime. Check "targetAdsPort" setting and PLC status`);
             }
           }
+        }
+
+        //The connection might have been lost and opened again by a newer attempt while setting up
+        if (this.socket !== socket) {
+          return reject(new ClientError(`connectToTarget(): Connection failed - connection was lost while setting it up`));
         }
 
         //Listening connection lost events
