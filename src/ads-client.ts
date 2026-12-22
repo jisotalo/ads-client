@@ -985,6 +985,12 @@ export class Client extends EventEmitter<AdsClientEvents> {
     try {
       await this.readTcSystemExtendedState();
     } catch (err) {
+      if (!(err as ClientError).adsError?.errorCode) {
+        //No answer (such as a timeout while TwinCAT is restarting), so we don't know if the extended state is supported.
+        //Without it the poller has no restart index and could miss the next restart, leaving dead subscriptions.
+        throw err;
+      }
+      //Target answered with an error -> extended state is not supported
       await this.readTcSystemState();
     }
 
