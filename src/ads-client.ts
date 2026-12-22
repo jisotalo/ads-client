@@ -1324,7 +1324,10 @@ export class Client extends EventEmitter<AdsClientEvents> {
           this.debug(`onConnectionLost()/tryToReconnect(): Reconnected successfully as ${res.localAmsNetId}:${res.localAdsPort}`);
 
           //Success -> dispose reconnection timer
-          this.clearTimer(this.reconnectionTimer);
+          //If the ID has changed, the connection was lost again meanwhile and the timer belongs to that newer attempt
+          if (this.reconnectionTimer.id === timerId) {
+            this.clearTimer(this.reconnectionTimer);
+          }
 
         })
         .catch(err => {
@@ -2301,6 +2304,8 @@ export class Client extends EventEmitter<AdsClientEvents> {
    * 
    * Returns array of subscription targets that failed to be subscribed
    * (empty array if all were restored successfully).
+   * 
+   * @throws Throws an error if the connection is lost while restoring. The backup is then kept for the next reconnect.
    */
   private async restoreSubscriptions() {
     const failedTargets: string[] = [];
@@ -2313,6 +2318,9 @@ export class Client extends EventEmitter<AdsClientEvents> {
     }
 
     this.debug(`restoreSubscriptions(): Starting to restore previously saved subscriptions`);
+
+    //A new connection always has a new connection object
+    const connection = this.connection;
 
     for (const targetName in this.previousSubscriptions) {
       for (const subscriptionHandle in this.previousSubscriptions[targetName]) {
@@ -2334,6 +2342,11 @@ export class Client extends EventEmitter<AdsClientEvents> {
 
           this.debug(`restoreSubscriptions(): Subscribing existing subscription ${target} failed. Error: %o`, err)
           failedTargets.push(target);
+        }
+
+        if (this.connection !== connection || !connection.connected) {
+          //Connection was lost while restoring. Keep the saved subscriptions, so that the next reconnect restores all of them
+          throw new ClientError(`restoreSubscriptions(): Connection was lost while restoring subscriptions`);
         }
       }
     }
