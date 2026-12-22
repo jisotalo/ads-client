@@ -62,6 +62,13 @@ describe('system state when connecting', () => {
     expect(client.metaData.tcSystemState.restartIndex).toBeUndefined();
   });
 
+  test.each([6, 7, 1861])('fails when the router answers with error %i, so that connecting can be tried again', async (errorCode) => {
+    const client = clientWithTarget(answer => answer({ ams: { error: true, errorCode, errorStr: 'Router error' }, ads: {} }));
+
+    await expect(client.setupPlcConnection()).rejects.toThrow('Reading TwinCAT system service state failed');
+    expect(client.metaData.tcSystemState).toBeUndefined();
+  });
+
   test('fails when there is no answer, so that connecting can be tried again', async () => {
     const client = clientWithTarget(() => { });
 
