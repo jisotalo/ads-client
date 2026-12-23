@@ -227,10 +227,22 @@ export class Client extends EventEmitter<AdsClientEvents> {
   private portRegisterTimeoutTimer?: NodeJS.Timeout = undefined;
 
   /**
-   * Container for previous subscriptions that were active
-   * before reconnecting or when PLC runtime symbol version changed.
+   * Subscriptions that are waiting to be restored.
+   *
+   * Together with {@link Client.activeSubscriptions} these are all subscriptions of the user:
+   * a subscription is removed from here when it has been restored.
    */
-  private previousSubscriptions?: ActiveSubscriptionContainer = undefined;
+  private previousSubscriptions: ActiveSubscription[] = [];
+
+  /**
+   * Timer for restoring again those subscriptions that failed to restore.
+   */
+  private restoreTimer: TimerObject = { id: 0 };
+
+  /**
+   * The latest restore, settled when it has ended. The next one waits for it.
+   */
+  private latestRestore: Promise<unknown> = Promise.resolve();
 
   /**
    * Active ADS requests that are waiting for responses.
@@ -662,6 +674,7 @@ export class Client extends EventEmitter<AdsClientEvents> {
       //Clear other timers
       clearTimeout(this.portRegisterTimeoutTimer);
       this.clearTimer(this.tcSystemStatePollerTimer);
+      this.clearTimer(this.restoreTimer);
 
       //If forced, then just destroy the socket
       if (forceDisconnect) {
@@ -1264,7 +1277,11 @@ export class Client extends EventEmitter<AdsClientEvents> {
       //Resubscribing all subscriptions as they might be broken now
       try {
         await this.backupSubscriptions(true);
-        await this.restoreSubscriptions();
+        const failures = await this.restoreSubscriptions();
+
+        if (failures.length) {
+          this.warn(`Target PLC symbol version changed and following subscriptions were not restored:\n - ${failures.join('\n - ')}`);
+        }
 
       } catch (err) {
         this.warn(`Target PLC symbol version changed and all subscriptions were not restored (data might be lost from now on). Error info: ${JSON.stringify(err)}`);
@@ -1324,7 +1341,10 @@ export class Client extends EventEmitter<AdsClientEvents> {
           this.debug(`onConnectionLost()/tryToReconnect(): Reconnected successfully as ${res.localAmsNetId}:${res.localAdsPort}`);
 
           //Success -> dispose reconnection timer
-          this.clearTimer(this.reconnectionTimer);
+          //If the ID has changed, the connection was lost again meanwhile and the timer belongs to that newer attempt
+          if (this.reconnectionTimer.id === timerId) {
+            this.clearTimer(this.reconnectionTimer);
+          }
 
         })
         .catch(err => {
@@ -2256,32 +2276,12 @@ export class Client extends EventEmitter<AdsClientEvents> {
    * @param unsubscribe If `true`, {@link Client.unsubscribeAll()} is also called after saving
    */
   private async backupSubscriptions(unsubscribe: boolean) {
-    let count = 0;
+    const active = Object.values(this.activeSubscriptions)
+      .flatMap(subscriptions => Object.values(subscriptions) as ActiveSubscription[])
+      .filter(subscription => !subscription.internal && !this.previousSubscriptions.includes(subscription));
 
-    if (this.previousSubscriptions !== undefined) {
-      return;
-    }
-
-    this.previousSubscriptions = {};
-
-    for (const targetName in this.activeSubscriptions) {
-      for (const subscriptionHandle in this.activeSubscriptions[targetName]) {
-        const subscription = this.activeSubscriptions[targetName][subscriptionHandle];
-
-        if (subscription.internal) {
-          continue;
-        }
-
-        if (!this.previousSubscriptions[targetName]) {
-          this.previousSubscriptions[targetName] = {};
-        }
-
-        //Copy
-        this.previousSubscriptions[targetName][subscription.notificationHandle] = { ...subscription };
-
-        count++;
-      }
-    }
+    //Those that are still waiting to be restored are kept
+    this.previousSubscriptions = [...active, ...this.previousSubscriptions];
 
     if (unsubscribe) {
       try {
@@ -2291,9 +2291,9 @@ export class Client extends EventEmitter<AdsClientEvents> {
       }
     }
 
-    this.debug(`backupSubscriptions(): Total of ${count} subcriptions backupped for restoring`);
+    this.debug(`backupSubscriptions(): Total of ${active.length} subcriptions backupped for restoring`);
 
-    return count;
+    return active.length;
   }
 
   /**
@@ -2301,44 +2301,68 @@ export class Client extends EventEmitter<AdsClientEvents> {
    * 
    * Returns array of subscription targets that failed to be subscribed
    * (empty array if all were restored successfully).
+   * 
+   * @throws Throws an error if the connection is lost while restoring. The backup is then kept for the next reconnect.
    */
-  private async restoreSubscriptions() {
-    const failedTargets: string[] = [];
-    let totalCount = 0;
-    let successCount = 0;
+  private restoreSubscriptions(): Promise<string[]> {
+    //One at a time, as two restores could subscribe to the same target
+    const restore = this.latestRestore.then(() => this.restorePreviousSubscriptions());
+    this.latestRestore = restore.catch(() => { });
 
-    if (!this.previousSubscriptions) {
+    return restore;
+  }
+
+  /**
+   * Subscribes again to each of the {@link Client.previousSubscriptions}. Those that fail are kept and
+   * tried again after `settings.reconnectInterval`, for as long as the connection lasts.
+   *
+   * @returns Array of failed targets
+   */
+  private async restorePreviousSubscriptions() {
+    const failedTargets: string[] = [];
+    const subscriptions = this.previousSubscriptions;
+
+    this.clearTimer(this.restoreTimer);
+
+    if (!subscriptions.length) {
       this.debug(`restoreSubscriptions(): No previous subscriptions to restore`);
       return failedTargets;
     }
 
     this.debug(`restoreSubscriptions(): Starting to restore previously saved subscriptions`);
 
-    for (const targetName in this.previousSubscriptions) {
-      for (const subscriptionHandle in this.previousSubscriptions[targetName]) {
-        const subscription = this.previousSubscriptions[targetName][subscriptionHandle];
+    //A new connection always has a new connection object
+    const connection = this.connection;
 
-        if (subscription.internal) {
-          continue;
-        }
+    for (const subscription of subscriptions) {
+      try {
+        await this.subscribe({ ...subscription.settings }, subscription.targetOpts);
+        this.previousSubscriptions = this.previousSubscriptions.filter(previous => previous !== subscription);
 
-        try {
-          totalCount++;
-          await this.subscribe({ ...subscription.settings }, subscription.targetOpts);
-          successCount++;
+      } catch (err: any) {
+        const target = typeof subscription.settings.target === 'string'
+          ? subscription.settings.target
+          : JSON.stringify(subscription.settings.target);
 
-        } catch (err: any) {
-          const target = typeof subscription.settings.target === 'string'
-            ? subscription.settings.target
-            : JSON.stringify(subscription.settings.target);
+        this.debug(`restoreSubscriptions(): Subscribing existing subscription ${target} failed. Error: %o`, err)
+        failedTargets.push(target);
+      }
 
-          this.debug(`restoreSubscriptions(): Subscribing existing subscription ${target} failed. Error: %o`, err)
-          failedTargets.push(target);
-        }
+      if (this.connection !== connection || !connection.connected) {
+        //Connection was lost while restoring. The next reconnect restores the rest
+        throw new ClientError(`restoreSubscriptions(): Connection was lost while restoring subscriptions`);
       }
     }
-    this.previousSubscriptions = undefined;
-    this.debug(`restoreSubscriptions(): Restored ${successCount}/${totalCount} subscriptions`);
+
+    this.debug(`restoreSubscriptions(): Restored ${subscriptions.length - failedTargets.length}/${subscriptions.length} subscriptions`);
+
+    if (failedTargets.length) {
+      this.restoreTimer.timer = setTimeout(() => {
+        this.restoreSubscriptions()
+          .then(failures => !failures.length && this.warn(`All subscriptions are now restored`))
+          .catch(err => this.debug(`restoreSubscriptions(): Restoring again failed: %o`, err));
+      }, this.settings.reconnectInterval);
+    }
 
     return failedTargets;
   }
@@ -3737,6 +3761,9 @@ export class Client extends EventEmitter<AdsClientEvents> {
    * ```
    */
   public disconnect(force: boolean = false): Promise<void> {
+    //Nothing is restored after a disconnect by the user
+    this.previousSubscriptions = [];
+
     return this.disconnectFromTarget(force);
   }
 
