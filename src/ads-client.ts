@@ -1918,39 +1918,9 @@ export class Client extends EventEmitter<AdsClientEvents> {
             const subscription = this.activeSubscriptions[key]?.[sample.notificationHandle];
 
             if (subscription) {
-              this.debug(`onAdsCommandReceived(): Notification received from ${key} for handle ${sample.notificationHandle} (%o)`, subscription.settings.target)
-
-              subscription.parseNotification(sample.payload, stamp.timestamp)
-                .then(data => {
-                  subscription.latestData = data;
-
-                  try {
-                    subscription.settings.callback && subscription.settings.callback(subscription.latestData, subscription);
-                  } catch (err) {
-                    this.debug(`onAdsCommandReceived(): Calling user callback for notification failed: %o`, err);
-                  }
-                })
-                .catch(err => {
-                  this.debug(`onAdsCommandReceived(): Notification received but parsing Javascript object failed: %o`, err);
-                  this.emit('client-error', new ClientError(`An ADS notification received but parsing data to a Javascript object failed. Subscription: ${JSON.stringify(subscription)}`, err));
-                });
-
-            } else if (this.settings.deleteUnknownSubscriptions) {
-              this.debug(`onAdsCommandReceived(): An ADS notification with an unknown handle ${sample.notificationHandle} was received from ${key}. Trying to delete it to save resources (deleteUnknownSubscriptions is set).`);
-
-              this.deleteNotificationHandle(sample.notificationHandle, packet.ams.sourceAmsAddress)
-                .then(() => {
-                  this.debug(`onAdsCommandReceived(): An ADS notification with an unknown handle ${sample.notificationHandle} was received from ${key} and automatically deleted`);
-                  this.warn(`An ADS notification with an unknown handle ${sample.notificationHandle} was received from ${key} and automatically deleted`);
-                })
-                .catch(err => {
-                  this.debug(`onAdsCommandReceived(): Failed to delete an unknown ADS notification handle ${sample.notificationHandle} (from ${key}): %o`, err);
-                  this.emit('client-error', new ClientError(`Failed to delete an unknown ADS notification handle ${sample.notificationHandle} (from ${key})`, err));
-                });
-
+              this.deliverNotification(subscription, sample.payload, stamp.timestamp);
             } else {
-              this.debug(`onAdsCommandReceived(): Notification received with unknown handle ${sample.notificationHandle} (${key})`);
-              this.warn(`An ADS notification with an unknown handle ${sample.notificationHandle} was received from ${key}. Use unsubscribe() or deleteUnknownSubscriptions setting to save resources.`);
+              this.handleUnknownNotification(sample.notificationHandle, packet.ams.sourceAmsAddress);
             }
           }
         }
@@ -2068,6 +2038,61 @@ export class Client extends EventEmitter<AdsClientEvents> {
     }
 
     return packet;
+  }
+
+  /**
+   * Parses a received notification and passes it to the callback of the subscription.
+   * 
+   * @param subscription Subscription that the notification belongs to
+   * @param payload Raw data of the notification
+   * @param timestamp Timestamp of the notification
+   */
+  private deliverNotification(subscription: ActiveSubscription, payload: Buffer, timestamp: Date) {
+    this.debug(`deliverNotification(): Notification received from ${ADS.amsAddressToString(subscription.remoteAddress)} for handle ${subscription.notificationHandle} (%o)`, subscription.settings.target)
+
+    subscription.parseNotification(payload, timestamp)
+      .then(data => {
+        subscription.latestData = data;
+
+        try {
+          subscription.settings.callback && subscription.settings.callback(subscription.latestData, subscription);
+        } catch (err) {
+          this.debug(`deliverNotification(): Calling user callback for notification failed: %o`, err);
+        }
+      })
+      .catch(err => {
+        this.debug(`deliverNotification(): Notification received but parsing Javascript object failed: %o`, err);
+        this.emit('client-error', new ClientError(`An ADS notification received but parsing data to a Javascript object failed. Subscription: ${JSON.stringify(subscription)}`, err));
+      });
+  }
+
+  /**
+   * Handles a notification that has no subscription: deletes its handle from the target
+   * if `deleteUnknownSubscriptions` is set, otherwise only warns.
+   * 
+   * @param notificationHandle Unknown notification handle
+   * @param sourceAmsAddress Address that sent the notification
+   */
+  private handleUnknownNotification(notificationHandle: number, sourceAmsAddress: AmsAddress) {
+    const key = ADS.amsAddressToString(sourceAmsAddress);
+
+    if (this.settings.deleteUnknownSubscriptions) {
+      this.debug(`handleUnknownNotification(): An ADS notification with an unknown handle ${notificationHandle} was received from ${key}. Trying to delete it to save resources (deleteUnknownSubscriptions is set).`);
+
+      this.deleteNotificationHandle(notificationHandle, sourceAmsAddress)
+        .then(() => {
+          this.debug(`handleUnknownNotification(): An ADS notification with an unknown handle ${notificationHandle} was received from ${key} and automatically deleted`);
+          this.warn(`An ADS notification with an unknown handle ${notificationHandle} was received from ${key} and automatically deleted`);
+        })
+        .catch(err => {
+          this.debug(`handleUnknownNotification(): Failed to delete an unknown ADS notification handle ${notificationHandle} (from ${key}): %o`, err);
+          this.emit('client-error', new ClientError(`Failed to delete an unknown ADS notification handle ${notificationHandle} (from ${key})`, err));
+        });
+
+    } else {
+      this.debug(`handleUnknownNotification(): Notification received with unknown handle ${notificationHandle} (${key})`);
+      this.warn(`An ADS notification with an unknown handle ${notificationHandle} was received from ${key}. Use unsubscribe() or deleteUnknownSubscriptions setting to save resources.`);
+    }
   }
 
   /**
