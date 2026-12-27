@@ -4,6 +4,7 @@
   "description": "Beckhoff TwinCAT ADS client library for Node.js (unofficial). Connect to a Beckhoff TwinCAT automation system using the ADS protocol from a Node.js app.",
   "main": "./dist/ads-client.js",
   "scripts": {
+    "test": "jest --passWithNoTests --testPathIgnorePatterns /node_modules/ /TC2/ /TC3/",
     "test-tc3": "jest --runInBand TC3/ads-client.test.js",
     "test-tc2": "jest --runInBand TC2/ads-client.test.js",
     "build": "tsc",
