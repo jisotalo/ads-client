@@ -1490,6 +1490,10 @@ There are separate tests for TwinCAT 2 and TwinCAT 3.
 PLC projects for running test suites are located in the following repository:
 [https://github.com/jisotalo/ads-client-test-plc-project](https://github.com/jisotalo/ads-client-test-plc-project).
 
+### Tests without a PLC
+
+Tests directly under `test/` need no PLC. Build first with `npm run build`, then run them with `npm test`. They also run in GitHub Actions for each pull request.
+
 ### TwinCAT 3 tests
 
 Tests are run with command `npm run test-tc3`. TwinCAT 3 test PLC projects needs to be running in the target system.
