@@ -238,6 +238,20 @@ export class Client extends EventEmitter<AdsClientEvents> {
   private activeAdsRequests: ActiveAdsRequestContainer = {};
 
   /**
+   * `AddNotification` requests in progress. Each promise resolves when the request has
+   * either registered its subscription or failed.
+   */
+  private pendingAddNotifications: Set<Promise<void>> = new Set();
+
+  /**
+   * Notifications with an unknown handle that arrived while `AddNotification` requests were in progress.
+   * 
+   * The target can send the first notification before the response that tells us its handle.
+   * Key is `<AMS address>/<notification handle>`.
+   */
+  private heldNotifications: Map<string, { payload: Buffer, timestamp: Date }[]> = new Map();
+
+  /**
    * Next invoke ID to be used for ADS requests.
    */
   private nextInvokeId: number = 0;
@@ -671,6 +685,7 @@ export class Client extends EventEmitter<AdsClientEvents> {
 
         this.metaData = { ...this.defaultMetaData };
         this.activeSubscriptions = {};
+        this.heldNotifications.clear();
 
         this.socket?.removeAllListeners();
         this.socket?.destroy();
@@ -700,6 +715,7 @@ export class Client extends EventEmitter<AdsClientEvents> {
 
         this.metaData = { ...this.defaultMetaData };
         this.activeSubscriptions = {};
+        this.heldNotifications.clear();
 
         this.socket?.removeAllListeners();
         this.socket?.destroy();
@@ -727,6 +743,7 @@ export class Client extends EventEmitter<AdsClientEvents> {
 
         this.metaData = { ...this.defaultMetaData };
         this.activeSubscriptions = {};
+        this.heldNotifications.clear();
 
         this.debug(`disconnectFromTarget(): Connection closing failed, connection was forced to close`);
         if (isReconnecting) {
@@ -1918,39 +1935,11 @@ export class Client extends EventEmitter<AdsClientEvents> {
             const subscription = this.activeSubscriptions[key]?.[sample.notificationHandle];
 
             if (subscription) {
-              this.debug(`onAdsCommandReceived(): Notification received from ${key} for handle ${sample.notificationHandle} (%o)`, subscription.settings.target)
-
-              subscription.parseNotification(sample.payload, stamp.timestamp)
-                .then(data => {
-                  subscription.latestData = data;
-
-                  try {
-                    subscription.settings.callback && subscription.settings.callback(subscription.latestData, subscription);
-                  } catch (err) {
-                    this.debug(`onAdsCommandReceived(): Calling user callback for notification failed: %o`, err);
-                  }
-                })
-                .catch(err => {
-                  this.debug(`onAdsCommandReceived(): Notification received but parsing Javascript object failed: %o`, err);
-                  this.emit('client-error', new ClientError(`An ADS notification received but parsing data to a Javascript object failed. Subscription: ${JSON.stringify(subscription)}`, err));
-                });
-
-            } else if (this.settings.deleteUnknownSubscriptions) {
-              this.debug(`onAdsCommandReceived(): An ADS notification with an unknown handle ${sample.notificationHandle} was received from ${key}. Trying to delete it to save resources (deleteUnknownSubscriptions is set).`);
-
-              this.deleteNotificationHandle(sample.notificationHandle, packet.ams.sourceAmsAddress)
-                .then(() => {
-                  this.debug(`onAdsCommandReceived(): An ADS notification with an unknown handle ${sample.notificationHandle} was received from ${key} and automatically deleted`);
-                  this.warn(`An ADS notification with an unknown handle ${sample.notificationHandle} was received from ${key} and automatically deleted`);
-                })
-                .catch(err => {
-                  this.debug(`onAdsCommandReceived(): Failed to delete an unknown ADS notification handle ${sample.notificationHandle} (from ${key}): %o`, err);
-                  this.emit('client-error', new ClientError(`Failed to delete an unknown ADS notification handle ${sample.notificationHandle} (from ${key})`, err));
-                });
-
+              this.deliverNotification(subscription, sample.payload, stamp.timestamp);
+            } else if (this.pendingAddNotifications.size > 0) {
+              this.holdNotification(sample.notificationHandle, packet.ams.sourceAmsAddress, sample.payload, stamp.timestamp);
             } else {
-              this.debug(`onAdsCommandReceived(): Notification received with unknown handle ${sample.notificationHandle} (${key})`);
-              this.warn(`An ADS notification with an unknown handle ${sample.notificationHandle} was received from ${key}. Use unsubscribe() or deleteUnknownSubscriptions setting to save resources.`);
+              this.handleUnknownNotification(sample.notificationHandle, packet.ams.sourceAmsAddress);
             }
           }
         }
@@ -2071,6 +2060,98 @@ export class Client extends EventEmitter<AdsClientEvents> {
   }
 
   /**
+   * Parses a received notification and passes it to the callback of the subscription.
+   * 
+   * @param subscription Subscription that the notification belongs to
+   * @param payload Raw data of the notification
+   * @param timestamp Timestamp of the notification
+   */
+  private deliverNotification(subscription: ActiveSubscription, payload: Buffer, timestamp: Date) {
+    this.debug(`deliverNotification(): Notification received from ${ADS.amsAddressToString(subscription.remoteAddress)} for handle ${subscription.notificationHandle} (%o)`, subscription.settings.target)
+
+    subscription.parseNotification(payload, timestamp)
+      .then(data => {
+        subscription.latestData = data;
+
+        try {
+          subscription.settings.callback && subscription.settings.callback(subscription.latestData, subscription);
+        } catch (err) {
+          this.debug(`deliverNotification(): Calling user callback for notification failed: %o`, err);
+        }
+      })
+      .catch(err => {
+        this.debug(`deliverNotification(): Notification received but parsing Javascript object failed: %o`, err);
+        this.emit('client-error', new ClientError(`An ADS notification received but parsing data to a Javascript object failed. Subscription: ${JSON.stringify(subscription)}`, err));
+      });
+  }
+
+  /**
+   * Holds a notification that has an unknown handle, as the handle might belong to an `AddNotification`
+   * request that is still in progress. If so, {@link Client.addSubscription}() delivers it.
+   * 
+   * The handle is unknown for real if none of the requests now in progress registers it.
+   * 
+   * @param notificationHandle Unknown notification handle
+   * @param sourceAmsAddress Address that sent the notification
+   * @param payload Raw data of the notification
+   * @param timestamp Timestamp of the notification
+   */
+  private holdNotification(notificationHandle: number, sourceAmsAddress: AmsAddress, payload: Buffer, timestamp: Date) {
+    const key = `${ADS.amsAddressToString(sourceAmsAddress)}/${notificationHandle}`;
+    const held = this.heldNotifications.get(key);
+
+    if (held) {
+      held.push({ payload, timestamp });
+      return;
+    }
+
+    this.debug(`holdNotification(): Holding notifications of unknown handle ${key} until pending subscriptions are ready`);
+
+    const notifications = [{ payload, timestamp }];
+    this.heldNotifications.set(key, notifications);
+
+    //Requests started later can't own this handle, so there is no need to wait for them
+    Promise.all(this.pendingAddNotifications).then(() => {
+      //Already delivered, or the connection was closed?
+      if (this.heldNotifications.get(key) !== notifications) {
+        return;
+      }
+
+      this.heldNotifications.delete(key);
+      this.handleUnknownNotification(notificationHandle, sourceAmsAddress);
+    });
+  }
+
+  /**
+   * Handles a notification that has no subscription: deletes its handle from the target
+   * if `deleteUnknownSubscriptions` is set, otherwise only warns.
+   * 
+   * @param notificationHandle Unknown notification handle
+   * @param sourceAmsAddress Address that sent the notification
+   */
+  private handleUnknownNotification(notificationHandle: number, sourceAmsAddress: AmsAddress) {
+    const key = ADS.amsAddressToString(sourceAmsAddress);
+
+    if (this.settings.deleteUnknownSubscriptions) {
+      this.debug(`handleUnknownNotification(): An ADS notification with an unknown handle ${notificationHandle} was received from ${key}. Trying to delete it to save resources (deleteUnknownSubscriptions is set).`);
+
+      this.deleteNotificationHandle(notificationHandle, sourceAmsAddress)
+        .then(() => {
+          this.debug(`handleUnknownNotification(): An ADS notification with an unknown handle ${notificationHandle} was received from ${key} and automatically deleted`);
+          this.warn(`An ADS notification with an unknown handle ${notificationHandle} was received from ${key} and automatically deleted`);
+        })
+        .catch(err => {
+          this.debug(`handleUnknownNotification(): Failed to delete an unknown ADS notification handle ${notificationHandle} (from ${key}): %o`, err);
+          this.emit('client-error', new ClientError(`Failed to delete an unknown ADS notification handle ${notificationHandle} (from ${key})`, err));
+        });
+
+    } else {
+      this.debug(`handleUnknownNotification(): Notification received with unknown handle ${notificationHandle} (${key})`);
+      this.warn(`An ADS notification with an unknown handle ${notificationHandle} was received from ${key}. Use unsubscribe() or deleteUnknownSubscriptions setting to save resources.`);
+    }
+  }
+
+  /**
    * Adds a new subscription to the target (an ADS device notification).
    * 
    * Sends a `AddNotification` ADS command.
@@ -2145,6 +2226,10 @@ export class Client extends EventEmitter<AdsClientEvents> {
 
     //24..40 reserved
 
+    let requestDone!: () => void;
+    const pendingRequest = new Promise<void>(resolve => requestDone = resolve);
+    this.pendingAddNotifications.add(pendingRequest);
+
     try {
       const res = await this.sendAdsCommand<AdsAddNotificationResponse>({
         adsCommand: ADS.ADS_COMMAND.AddNotification,
@@ -2193,11 +2278,26 @@ export class Client extends EventEmitter<AdsClientEvents> {
 
       this.activeSubscriptions[key][subscription.notificationHandle] = subscription;
 
+      //Deliver notifications that arrived before the response
+      const heldKey = `${key}/${subscription.notificationHandle}`;
+      const held = this.heldNotifications.get(heldKey);
+
+      if (held) {
+        this.heldNotifications.delete(heldKey);
+
+        //On next tick the caller already has the subscription, but no newer notification has been handled yet
+        process.nextTick(() => held.forEach(({ payload, timestamp }) => this.deliverNotification(subscription, payload, timestamp)));
+      }
+
       return subscription;
 
     } catch (err) {
       this.debug(`addSubscription(): Subscribing to %o failed: %o`, settings.target, err);
       throw new ClientError(`addSubscription(): Subscribing to ${JSON.stringify(settings.target)} failed`, err);
+
+    } finally {
+      this.pendingAddNotifications.delete(pendingRequest);
+      requestDone();
     }
   }
 
