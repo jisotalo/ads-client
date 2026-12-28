@@ -32,6 +32,7 @@ import Debug from "debug";
 import Long from "long";
 import * as ADS from './ads-commons';
 import ClientError from "./client-error";
+import TransportSocket from "./transport-socket";
 
 import type {
   ActiveAdsRequestContainer,
@@ -193,7 +194,7 @@ export class Client extends EventEmitter<AdsClientEvents> {
   private receiveBuffer = Buffer.alloc(0);
 
   /**
-   * Used TCP socket instance.
+   * Used TCP socket instance, or the custom transport if `settings.transport` is set.
    */
   private socket?: Socket = undefined;
 
@@ -445,7 +446,7 @@ export class Client extends EventEmitter<AdsClientEvents> {
       this.debug(`connectToTarget(): Connecting to target at ${this.settings.routerAddress}:${this.settings.routerTcpPort} (reconnecting: ${isReconnecting})`);
 
       //Creating a socket and setting it up
-      const socket = new Socket();
+      const socket = this.settings.transport ? new TransportSocket(this.settings.transport) as unknown as Socket : new Socket();
       socket.setNoDelay(true);
 
       //Listening error event during connection

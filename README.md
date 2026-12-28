@@ -50,6 +50,7 @@ See [`legacy-v1` branch](https://github.com/jisotalo/ads-client/tree/legacy-v1) 
   - [Setup 3 - Connect from any Node.js system](#setup-3---connect-from-any-nodejs-system)
   - [Setup 4 - Connect from local system](#setup-4---connect-from-local-system)
   - [Setup 5 - Docker container](#setup-5---docker-container)
+  - [Setup 6 - Custom transport](#setup-6---custom-transport)
 - [Important](#important)
   - [Enabling localhost support on TwinCAT 3](#enabling-localhost-support-on-twincat-3)
   - [Structured variables](#structured-variables)
@@ -305,6 +306,41 @@ const client = new Client({
 It's also possible to run the client in a docker containers, also with a separate router (Linux systems).
 
 I'm available for coding work if you need help with this. See [Support](#support)
+
+## Setup 6 - Custom transport
+
+By default the client opens a TCP socket to an ADS router. With the `transport` setting, it uses an object of yours instead. This makes it possible to use for example ADS-over-MQTT, without a router on the client's system.
+
+The transport carries AMS/TCP packets, the same bytes as the TCP socket.
+
+```ts
+import { Client, AdsTransport, AdsTransportHandlers } from 'ads-client';
+
+class MyTransport implements AdsTransport {
+  async connect(handlers: AdsTransportHandlers) {
+    //Open the connection. Then call
+    // - handlers.data(buffer) when data is received
+    // - handlers.close(hadError) if the connection closes by itself
+    // - handlers.error(err) if the connection fails
+  }
+
+  write(data: Buffer) {
+    //Send the data to the target
+  }
+
+  async close() {
+    //Close the connection. No handlers should be called afterwards
+  }
+}
+
+const client = new Client({
+  localAmsNetId: '192.168.1.10.1.1', //Needed if the transport has no router to register an ADS port with
+  localAdsPort: 32750,
+  targetAmsNetId: '192.168.1.120.1.1',
+  targetAdsPort: 851,
+  transport: new MyTransport()
+});
+```
 
 # Important 
 

@@ -186,6 +186,40 @@ export interface AdsClientEvents {
 }
 
 /**
+ * Callbacks that an {@link AdsTransport} calls while it is connected.
+ * 
+ * @category Types
+ */
+export interface AdsTransportHandlers {
+  /** Bytes received from the target, as AMS/TCP packets (they can be split or combined freely) */
+  data(data: Buffer): void,
+
+  /** The connection was closed without `close()` being called */
+  close(hadError: boolean): void,
+
+  /** The connection failed */
+  error(err: Error): void
+}
+
+/**
+ * A link that carries AMS/TCP packets between the client and the target, in place of a TCP socket.
+ * 
+ * See {@link AdsClientSettings.transport}
+ * 
+ * @category Types
+ */
+export interface AdsTransport {
+  /** Opens the connection. Resolves once `write()` can be called */
+  connect(handlers: AdsTransportHandlers): Promise<void>,
+
+  /** Sends AMS/TCP packets to the target */
+  write(data: Buffer): void,
+
+  /** Closes the connection. No handler should be called afterwards */
+  close(): Promise<void>
+}
+
+/**
  * Client settings
  * 
  * @category Types
@@ -249,6 +283,16 @@ export interface AdsClientSettings {
    * See https://nodejs.org/api/net.html#socketconnectoptions-connectlistener
    */
   localTcpPort?: number,
+
+  /** 
+   * **Optional**: Transport that carries the AMS/TCP frames instead of a TCP socket (default: `undefined` -> TCP socket) 
+   * 
+   * Can be used for example to connect using ADS-over-MQTT.
+   * 
+   * When set, `routerAddress`, `routerTcpPort`, `localAddress` and `localTcpPort` are not used.
+   * If the transport has no router that registers an ADS port, set `localAmsNetId` and `localAdsPort` too.
+   */
+  transport?: AdsTransport,
 
   /** 
    * **Optional**: Local AmsNetId to use (default: `(empty string)` -> automatic) 
